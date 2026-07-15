@@ -1,0 +1,424 @@
+---
+title: "simulation_models_quant3"
+format: html
+editor_options: 
+  chunk_output_type: console
+---
+
+## Purpose
+
+This script runs a simulation loop whereby 100 models are run to a simulated dataset, where 20 models are run for each n_lang (number of languages) 4:8. Then various figures visualise the effect sizes across n_lang.
+
+## Set-up
+
+```{r}
+set.seed(416)
+```
+
+```{r setup}
+#| cache: false
+pacman::p_load(
+  tidyverse, brms, tidybayes, posterior,
+  patchwork, ggridges, here, glue, kableExtra,
+  gt, janitor
+)
+```
+
+```{r}
+df_sim <- readRDS(here("input", "df_sim_quant3.rds"))
+```
+
+```{r posteriors}
+# load posteriors from original model
+tbl_quant3_posteriors <- readRDS(here("input", "tbl_quant3_posteriors.rds")) |> 
+  filter(!str_detect(term, "correct_response\\d*:")) # because we don't include the correct response interaction in our new model
+```
+
+```{r}
+# load the single model already run on the simulated data; we'll re-fit from this model
+fit_single_check <- readRDS(here("input", "brm_quant3_sim_single_check_object.rds"))
+```
+
+
+```{r functions}
+# helper functions
+source(here("R", "helpers.R"))
+# design parameters
+source(here("R", "design_params.R"))
+```
+
+### Plot theme
+
+```{r}
+theme_set(
+  theme_bw() +
+  theme(
+    text = element_text(size = 12)
+  )
+)
+```
+
+Colour scheme
+
+```{r}
+# ColorBrewer Set2 (muted, 8 colours)
+set2 <- RColorBrewer::brewer.pal(8, "Set2")
+set1 <- RColorBrewer::brewer.pal(8, "Set1")
+
+options(
+  ggplot2.discrete.colour = \(...) scale_colour_manual(values = set2),
+  ggplot2.discrete.fill   = \(...) scale_fill_manual(values = set2)
+)
+```
+
+```{r}
+my_colours <- c(
+  # response colours
+  "correct" = set2[1],
+  "incorrect"   = set2[2],
+  "TRUE" = set2[1],
+  "FALSE"   = set2[2],
+  "accept" = set2[1],
+  "reject"   = set2[2],
+  # age group colours
+  "Adult" = set2[3],
+  "Child" = set2[4],
+  # quantifier colours: set1
+  "Some" = set1[3],
+  "All" = set1[4],
+  "None" = set1[5]
+)
+```
+
+## Set priors
+
+```{r priors}
+# regularising priors for simulation
+priors_sim <- c(
+  set_prior("normal(2, 1)",   class = "Intercept"), # .5-.98 on probability scale
+  set_prior("normal(0, 1)",   class = "b"),
+  set_prior("normal(1, 0.5)", class = "b", coef = "age_group1"), # expect positive age effect (~0.5-1.5 log-odds difference)
+  set_prior("exponential(1)", class = "sd"),
+  set_prior("lkj(2)",         class = "cor")
+)
+```
+
+## Predictor specification
+
+To apply our contrasts to the dataset before simulating responses.
+
+```{r}
+apply_contrasts <- function(df) {
+  df <- df |>
+    mutate(
+      quantifier       = factor(quantifier, levels = c("None", "Some", "All")),
+      age_group        = factor(age_group,  levels = c("Adult", "Child")),
+      correct_response = factor(correct_response)
+    )
+  
+  contrasts(df$quantifier)       <- MASS::contr.sdif(3)
+  contrasts(df$age_group)        <- contr.sum(2)
+  contrasts(df$correct_response) <- contr.sum(2) * -1
+  
+  df
+}
+```
+
+## Simulation loop
+
+Run a simulation loop of 20 models per the number of languages of 4:8 (100 models total). Each simulation:
+
+1. Simulates a design with `n_lang` languages (4:8), 30 participants per age group per language, and 48 trials per participant based on the fixed object-to-condition mapping, with randomised trial order (z-scored within participant)
+2. Draws a parameter set from the widened @katsos_cross_2016 posterior (with sign flip for quantifier2M1 to reflect our prediction)
+3. Simulates responses
+4. Fits a model
+5. Saves the results, and then combines all simulations
+
+```{r sim-loop}
+#| eval: false
+n_sim       <- 20 # preferable would be 100, but would take forever
+n_lang_vals <- c(4, 5, 6, 7, 8)
+
+map(n_lang_vals, \(n_lang) {
+  map(seq_len(n_sim), \(i) {
+    # first check if the file already exists; skip it if so
+    result_file <- here("output", glue("sim_{n_lang}_{i}.rds"))
+    
+    if (file.exists(result_file)) return(NULL)  # skip if already done
+    
+    set.seed(n_lang * 1000 + i) # reproducible per iteration
+    
+    # 1. Simulate design
+    df_iter <- simulate_design(n_languages = n_lang,
+                               n_per_group = 30) |>
+      apply_contrasts()
+    # 2. Draw parameter
+    params_iter <- draw_params(tbl_quant3_posteriors, inflation = 1.5) |>
+      mutate(draw = ifelse(term == "quantifier2M1", abs(draw), draw))
+    # 3. simulate responses
+    df_iter <- simulate_responses(df_iter, params_iter)
+    # 4. Fit model (update the single model we just ran above with new data)
+    fit_iter <- update(
+      fit_single_check,
+      newdata   = df_iter,
+      recompile = FALSE,
+      chains    = 4,
+      cores     = 4,
+      iter      = 1000 # preferable is 2000, but too slow
+    )
+    # store results as a tibble
+      result <- posterior_summary(fit_iter) |>
+      as_tibble(rownames = "term") |>
+      filter(str_detect(term, "^b_")) |>
+      mutate(
+        term       = str_remove(term, "^b_"),
+        n_lang     = n_lang,
+        sim        = i,
+        true_value = setNames(params_iter$draw, params_iter$term)[term]
+      )
+    
+    # get convergence diagnostics separately
+    diag <- summary(fit_iter)$fixed |>
+      as_tibble(rownames = "term") |>
+      filter(str_detect(term, "^b_") | term %in% result$term) |>
+      summarise(
+        max_rhat     = max(Rhat),
+        min_bulk_ess = min(Bulk_ESS),
+        min_tail_ess = min(Tail_ESS)
+      )
+    
+    result <- result |>
+      mutate(
+        n_divergent  = nuts_params(fit_iter) |>
+          filter(Parameter == "divergent__") |>
+          summarise(n = sum(Value)) |>
+          pull(n),
+        max_rhat     = diag$max_rhat,
+        min_bulk_ess = diag$min_bulk_ess,
+        min_tail_ess = diag$min_tail_ess
+      )
+    # 5. Save the results tibble only to save storage space (sufficient for power)
+    saveRDS(result, result_file)
+    # save the first model per language too in case we need to do some diagnostics
+    if (i == 1) {
+      saveRDS(fit_iter, here("output",  glue("fit_{n_lang}_check.rds")))
+    }
+    
+  })
+})
+
+sim_results <- list.files(here("output"), 
+                          pattern = "^sim_", full.names = TRUE) |>
+  map(readRDS) |>
+  list_rbind()
+
+saveRDS(sim_results, here("output", "sim_quant3_results.rds"))
+```
+
+## Simulation results
+
+```{r load-sim-results}
+sim_results <- readRDS(here("output", "sim_quant3_results.rds"))
+```
+
+What proportion of the model Estimates' 95% CrI for each term included the true_value, i.e., the original paramater drawn from the Katsos model posterior for that particular simualtion?
+
+```{r}
+sim_results |>
+  group_by(term) |>
+  summarise(coverage = mean(true_value >= Q2.5 &
+                              true_value <= Q97.5))
+```
+
+N.B., trial_order_z wasn't included in the Katsos data, so it's NA.
+
+
+### Convergence
+
+How did the different number of languages affect convergence?
+
+```{r convergence-plot}
+sim_results |>
+  group_by(n_lang, sim) |>
+  summarise(
+    n_divergent  = first(n_divergent),
+    max_rhat     = first(max_rhat),
+    min_bulk_ess = first(min_bulk_ess),
+    .groups      = "drop"
+  ) |>
+  mutate(
+    converged = n_divergent == 0 & max_rhat < 1.01 & min_bulk_ess > 400
+  ) |>
+  group_by(n_lang) |>
+  summarise(
+    prop_converged  = mean(converged),
+    mean_divergent  = mean(n_divergent),
+    .groups         = "drop"
+  ) |>
+  ggplot(aes(x = n_lang, y = prop_converged)) +
+  geom_line(colour = set2[1]) +
+  geom_point(colour = set2[1], size = 3) +
+  scale_x_continuous(breaks = c(4, 5, 6, 7, 8)) +
+  scale_y_continuous(limits = c(0, 1), labels = scales::percent) +
+  labs(
+    x     = "Number of languages",
+    y     = "Proportion of converged models",
+    title = "Model convergence by number of languages"
+  ) +
+  theme_minimal()
+```
+
+### Parameter estimates
+
+```{r estimates-table}
+sim_results |>
+  group_by(n_lang, term) |>
+  summarise(
+    mean_estimate = mean(Estimate),
+    mean_q2.5     = mean(Q2.5),
+    mean_q97.5    = mean(Q97.5),
+    .groups       = "drop"
+  ) |>
+  mutate(
+    cell = glue("{round(mean_estimate, 2)}<br>[{round(mean_q2.5, 2)}, {round(mean_q97.5, 2)}]")
+  ) |>
+  select(term, n_lang, cell) |>
+  pivot_wider(names_from = n_lang, values_from = cell) |>
+  kableExtra::kbl(
+    escape = FALSE,
+    caption   = "Mean posterior estimates (95% CrI) by number of languages",
+    booktabs  = TRUE,
+    col.names = c("Term", paste0(c(4, 5, 6, 7, 8), " languages"))
+  ) |>
+  kableExtra::kable_styling(
+    bootstrap_options = c("striped", "hover", "condensed"),
+    full_width        = FALSE
+  )
+```
+
+```{r posterior-density-plot}
+sim_results |>
+  filter(term %in% c("quantifier2M1", "quantifier3M2", "age_group1",
+                     "quantifier2M1:age_group1", "quantifier3M2:age_group1")) |>
+  mutate(n_lang = factor(n_lang)) |>
+  ggplot(aes(x = Estimate, colour = n_lang)) +
+  geom_vline(xintercept = 0, colour = "darkslategrey", linetype = "dashed") +
+  geom_density(aes(group = n_lang), fill = NA) +
+  facet_wrap(~ term, scales = "free") +
+  scale_colour_manual(values = set2[1:5]) +
+  labs(
+    x      = "Estimate (log-odds)",
+    y      = "Density",
+    colour = "N languages",
+    title  = "Posterior estimates across simulations by number of languages"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "top")
+```
+
+### Power
+
+How often does the 95% CrI exclude 0 for each N languages? The table also reports mean bias (estimate minus true value) and mean half-width of the 95% CrI.
+
+```{r power-table}
+sim_results |>
+  group_by(n_lang, term) |>
+  summarise(
+    power      = mean(Q2.5 > 0 | Q97.5 < 0),
+    mean_bias  = mean(Estimate - true_value),
+    mean_width = mean(Q97.5 - Q2.5),
+    .groups    = "drop"
+  ) |>
+  mutate(
+    cell = glue("{round(power * 100)}%<br>({round(mean_bias, 2)}, [±{round(mean_width / 2, 2)}])")
+  ) |>
+  select(term, n_lang, cell) |>
+  pivot_wider(names_from = n_lang, values_from = cell) |>
+  kableExtra::kbl(
+    escape = FALSE,
+    caption   = "Power (bias, [± half-CrI width]) by number of languages",
+    booktabs  = TRUE,
+    col.names = c("Term", paste0(c(4, 5, 6, 7, 8), " languages"))
+  ) |>
+  kableExtra::kable_styling(
+    bootstrap_options = c("striped", "hover", "condensed"),
+    full_width        = FALSE
+  )
+```
+
+#### Directional power
+
+Compare two power metrics: the 95% CrI excludes zero, versus the stricter criterion that the CrI excludes zero *and* the estimate is in the same direction as the true value.
+
+```{r directional-power}
+sim_power <- sim_results |>
+  mutate(
+    # does the 95% CrI exclude zero
+    excludes_zero = sign(Q2.5) == sign(Q97.5),
+    # is the estimate in the same direction as the true value
+    correct_direction = sign(Estimate) == sign(true_value),
+    # strict power: CrI excludes zero AND in the right direction
+    powered = excludes_zero & correct_direction
+  ) |>
+  group_by(n_lang, term) |>
+  summarise(
+    power_excludes_zero  = mean(excludes_zero),
+    power_directional    = mean(powered),
+    .groups = "drop"
+  )
+```
+
+```{r directional-power-plot}
+sim_power |>
+  pivot_longer(starts_with("power"), names_to = "metric", values_to = "power") |>
+  mutate(metric = recode(metric,
+    power_excludes_zero = "CrI excludes zero",
+    power_directional   = "Correct direction + CrI excludes zero"
+  )) |>
+  ggplot(aes(x = n_lang, y = power, colour = term, linetype = metric)) +
+  geom_line() +
+  geom_point() +
+  geom_hline(yintercept = 0.80, linetype = "dashed") +
+  scale_x_continuous(breaks = c(4, 5, 6, 7, 8)) +
+  labs(
+    title    = "Power by number of languages",
+    x        = "Number of languages",
+    y        = "Power (proportion of simulations)",
+    linetype = "Metric"
+  ) +
+  facet_grid(.~metric) +
+  theme_bw()
+```
+
+#### Power curves
+
+Per-term power curves. The 0.8 dashed line indicates the conventional 80% power threshold, the dotted line 90%.
+
+```{r power-curves}
+sim_results |>
+  group_by(n_lang, term) |>
+  summarise(
+    power   = mean(Q2.5 > 0 | Q97.5 < 0),
+    .groups = "drop"
+  ) |>
+  ggplot(aes(x = n_lang, y = power, colour = term)) +
+  geom_line() +
+  geom_point(size = 2) +
+  geom_hline(yintercept = 0.8, linetype = "dashed", colour = "grey40") +
+  geom_hline(yintercept = 0.9, linetype = "dotted", colour = "grey40") +
+  annotate("text", x = 4.1, y = 0.81, label = "80%", size = 3, colour = "grey40") +
+  annotate("text", x = 4.1, y = 0.91, label = "90%", size = 3, colour = "grey40") +
+  scale_x_continuous(breaks = c(4, 5, 6, 7, 8)) +
+  scale_y_continuous(limits = c(0, 1), labels = scales::percent) +
+  facet_wrap(term~.) +
+  labs(
+    x      = "Number of languages",
+    y      = "Power",
+    colour = "Term",
+    title  = "Power curve by number of languages"
+  ) +
+  theme_bw() +
+  theme(legend.position = "bottom")
+```
+
+
